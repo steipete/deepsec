@@ -202,6 +202,34 @@ export function deepsecDataIgnoreGlobs(root: string): string[] {
   return globs;
 }
 
+function hasEscapedBrace(pattern: string): boolean {
+  return pattern.includes("\\{") || pattern.includes("\\}");
+}
+
+// glob 11 rebuilds ignore patterns and drops backslash escapes. A directory
+// named data{prod,dev} then stays visible, while the rebuilt brace expansion
+// skips dataprod and datadev. Keep escaped brace ignores out of glob and
+// apply them with minimatch, which still honors the escapes. Do not set
+// nobrace on the glob call: matcher patterns such as *.{ts,tsx} must expand.
+async function globRelFiles(
+  patterns: string | string[],
+  cwd: string,
+  ignore: string[],
+): Promise<string[]> {
+  const rawFiles = await glob(patterns, {
+    cwd,
+    ignore: ignore.filter((pattern) => !hasEscapedBrace(pattern)),
+    nodir: true,
+    absolute: false,
+  });
+  const files = rawFiles.map((file) => file.replaceAll("\\", "/"));
+  const braceIgnores = ignore.filter(hasEscapedBrace);
+  if (braceIgnores.length === 0) return files;
+  return files.filter(
+    (rel) => !braceIgnores.some((pattern) => minimatch(rel, pattern, { dot: true, nocase: false })),
+  );
+}
+
 export class RegexScannerDriver implements ScannerDriver {
   async *scan(params: {
     root: string;
@@ -239,16 +267,10 @@ export class RegexScannerDriver implements ScannerDriver {
         message: `Globbing pattern ${globsDone}/${uniquePatterns.length}: ${group[0].filePatterns.slice(0, 3).join(", ")}${group[0].filePatterns.length > 3 ? "..." : ""}`,
         matcherSlug: "glob",
       };
-      const rawFiles = await glob(group[0].filePatterns, {
-        cwd: root,
-        ignore,
-        nodir: true,
-        absolute: false,
-      });
       // glob returns native separators on Windows ("src\api\foo.ts").
       // Record paths require POSIX separators (assertSafeFilePath rejects
       // "\"), so normalize once here before anything reads or writes records.
-      const files = rawFiles.map((f) => f.replaceAll("\\", "/"));
+      const files = await globRelFiles(group[0].filePatterns, root, ignore);
       globCache.set(key, files);
       yield {
         type: "matcher_done" as const,
@@ -551,12 +573,7 @@ export async function scan(params: {
   for (const [lang, exts] of Object.entries(LANGUAGE_EXTENSIONS)) {
     try {
       const patterns = exts.map((e) => `**/*${e}`);
-      const files = await glob(patterns, {
-        cwd: path.resolve(params.root),
-        ignore,
-        nodir: true,
-        absolute: false,
-      });
+      const files = await globRelFiles(patterns, path.resolve(params.root), ignore);
       const scanned = files.length;
       const candidates = recordsByLang.get(lang) ?? 0;
       if (scanned === 0) continue;
